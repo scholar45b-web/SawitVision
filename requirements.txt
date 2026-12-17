@@ -1,0 +1,5 @@
+# Gradio itself comes from sdk_version in README.md, so it is not listed here.
+# Keep TensorFlow/Keras at (or newer than) the versions in the Colab that trained the model.
+tensorflow-cpu==2.22.0
+keras==3.16.0
+opencv-python-headless==5.1.0.95
