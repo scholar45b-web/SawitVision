@@ -14,6 +14,6 @@ jobs:
           lfs: true
       - name: Push to Hugging Face Space
         env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_TOKEN: ${{ secrets.HF_CODESPACE }}
         run: git push --force https://inC0G4444:$HF_TOKEN@huggingface.co/spaces/inC0G4444/SawitVision main
         
