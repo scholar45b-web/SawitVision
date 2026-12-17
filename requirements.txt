@@ -3,3 +3,4 @@
 tensorflow-cpu==2.22.0
 keras==3.16.0
 opencv-python-headless==5.1.0.95
+spaces

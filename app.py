@@ -7,6 +7,16 @@ import cv2
 import tensorflow as tf
 import gradio as gr
 
+# ZeroGPU Spaces refuse to start unless one function is marked @spaces.GPU.
+# SawitVision runs fine on CPU, so this marker is never called; the model runs on CPU as before.
+try:
+    import spaces
+    @spaces.GPU
+    def _zerogpu_marker():
+        return None
+except ImportError:  # running outside Hugging Face
+    pass
+
 MODEL_PATH  = os.environ.get("SAWIT_MODEL", "sawitvision_mobilenetv2.keras")  # upload this file next to app.py
 USE_CLAHE   = True                  # the 94.6% model was trained with bilateral filter + CLAHE
 IMG_SIZE    = (224, 224)
