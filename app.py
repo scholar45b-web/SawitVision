@@ -209,19 +209,20 @@ def _editor_value(img):
 
 
 def _reset_outputs():
-    return render_result(), None, None, None
+    # result card, 3 analysis images, stored crop, and the empty "How the model decided" parts
+    return (render_result(), None, None, None, None, *trace_empty())
 
 
 def load_upload(path):
     if not path:
-        return (gr.skip(),) * 6
+        return (gr.skip(),) * (2 + N_RESET)
     img = _rgb(ImageOps.exif_transpose(Image.open(path)).convert("RGB"))
     return (_editor_value(img), img, *_reset_outputs())
 
 
 def load_camera(photo):
     if photo is None:
-        return (gr.skip(),) * 7
+        return (gr.skip(),) * (3 + N_RESET)
     img = _rgb(photo)
     return (_editor_value(img), img, *_reset_outputs(), gr.Image(visible=False))
 
@@ -242,7 +243,7 @@ def remove_photo():
 
 def classify_lasso(editor_value, original):
     def fail(text):
-        return render_result(error=text), None, None, None
+        return render_result(error=text), None, None, None, None, *trace_empty()
 
     if original is None:
         return fail("Upload or take a photo first.")
@@ -267,7 +268,165 @@ def classify_lasso(editor_value, original):
     note = None
     if p[top] < CONF_FLOOR:
         note = "Low confidence. Draw a tighter loop around the fruitlets or retake in better light."
-    return render_result(p, note=note), before, after, overlay(after, cam)
+    return render_result(p, note=note), before, after, overlay(after, cam), after, *trace_empty()
+
+
+# ----------------------------------------------------------------------------------------------
+# "How the model decided": trace one crop back through the network (runs only when asked)
+#   1. what each depth of MobileNetV2 reacts to (feature maps)
+#   2. Grad-CAM for each of the 3 grades
+#   3. occlusion test: hide one part at a time and see how much the score drops
+#   4. the last step in numbers: which of the 1280 features added most to the chosen grade
+# ----------------------------------------------------------------------------------------------
+STAGES = [  # (layer inside MobileNetV2, depth, what it usually reacts to)
+    ("Conv1_relu",           "Early",        "edges and colour changes"),
+    ("block_3_expand_relu",  "Early-middle", "small textures, fruitlet borders"),
+    ("block_6_expand_relu",  "Middle",       "fruitlet-sized textures and shapes"),
+    ("block_13_expand_relu", "Deep",         "larger parts of the bunch"),
+    ("out_relu",             "Last",         "1280 high-level features (Grad-CAM reads this layer)"),
+]
+OCC_PATCH, OCC_STRIDE = 56, 28          # 7 x 7 = 49 covered versions of the crop, one batch on CPU
+
+_base_net   = _layers[_base_i]
+_pre_layers = _layers[:_base_i]
+_head       = _layers[_base_i + 1:]
+try:
+    _have = {l.name for l in _base_net.layers}
+    _stages = [s for s in STAGES if s[0] in _have]
+    _feat_model = tf.keras.Model(_base_net.inputs, [_base_net.get_layer(s[0]).output for s in _stages])
+except Exception as e:
+    print("Feature maps unavailable:", e)
+    _stages, _feat_model = [], None
+_dense = [l for l in _head if isinstance(l, tf.keras.layers.Dense)]
+# The "last step in numbers" part needs the plain head from training: GAP -> (Dropout) -> Dense(3)
+_simple_head = (len(_dense) == 1 and len(_head) > 0
+                and isinstance(_head[0], tf.keras.layers.GlobalAveragePooling2D)
+                and all(isinstance(l, (tf.keras.layers.GlobalAveragePooling2D, tf.keras.layers.Dropout,
+                                       tf.keras.layers.Dense)) for l in _head))
+
+N_TRACE = 5   # trace_html, stage gallery, per-grade gallery, occlusion gallery, feature gallery
+N_RESET = 4 + 1 + N_TRACE
+
+
+def trace_empty(text="Check a crop first, then press Trace this crop."):
+    return (f'<div class="sv-sub">{text}</div>', None, None, None, None)
+
+
+def _norm(m):
+    m = np.asarray(m, "float32")
+    lo, hi = float(m.min()), float(m.max())
+    return (m - lo) / (hi - lo + 1e-8)
+
+
+def _tile(m, size=112):
+    # one activation map -> colour tile; NEAREST keeps the real grid size visible (7x7 stays blocky)
+    m = cv2.resize(_norm(m), (size, size), interpolation=cv2.INTER_NEAREST)
+    return cv2.cvtColor(cv2.applyColorMap(np.uint8(255 * m), cv2.COLORMAP_VIRIDIS), cv2.COLOR_BGR2RGB)
+
+
+def _strip(tiles, gap=6):
+    out = [tiles[0]]
+    for t in tiles[1:]:
+        out += [np.full((t.shape[0], gap, 3), 128, np.uint8), t]
+    return np.hstack(out)
+
+
+def trace_crop(img224):
+    if img224 is None:
+        return trace_empty("Check a crop first, then press Trace this crop.")
+    try:
+        x = tf.convert_to_tensor(img224[None].astype("float32"))
+        h = x
+        for l in _pre_layers:
+            h = l(h, training=False)
+        _, p = gradcam(img224)
+        top = int(np.argmax(p))
+
+        # 1. feature maps at 5 depths
+        stage_items, shapes = [], []
+        if _feat_model is not None:
+            feats = _feat_model(h, training=False)
+            feats = feats if isinstance(feats, (list, tuple)) else [feats]
+            for (lname, depth, what), f in zip(_stages, feats):
+                f = f[0].numpy()
+                hh, ww, cc = f.shape
+                shapes.append((depth, lname, f.shape))
+                strongest = np.argsort(f.mean(axis=(0, 1)))[::-1][:3]
+                tiles = [_tile(f.mean(-1))] + [_tile(f[..., c]) for c in strongest]
+                stage_items.append((_strip(tiles),
+                                    f"{depth}: {lname}, {hh}x{ww} grid, {cc} channels. Reacts to {what}. "
+                                    f"Left: average of all {cc} channels, then the 3 most active channels "
+                                    f"(#{', #'.join(str(int(c)) for c in strongest)}). Yellow = strong."))
+
+        # 2. Grad-CAM for every grade
+        grade_items = []
+        for i in range(NUM_CLASSES):
+            cam_i, _ = gradcam(img224, class_index=i)
+            empty = " No area pushed towards this grade." if cam_i.max() <= 0 else ""
+            grade_items.append((overlay(img224, cam_i),
+                                f"{names[i]} ({classes[i]}): {_pct(float(p[i]))}.{empty}"))
+
+        # 3. occlusion: cover one square at a time with the crop's average colour
+        fill = img224.reshape(-1, 3).mean(0).astype("uint8")
+        spots = range(0, IMG_SIZE[0] - OCC_PATCH + 1, OCC_STRIDE)
+        batch, boxes = [], []
+        for yy in spots:
+            for xx in spots:
+                im = img224.copy()
+                im[yy:yy + OCC_PATCH, xx:xx + OCC_PATCH] = fill
+                batch.append(im)
+                boxes.append((yy, xx))
+        po = model.predict(np.stack(batch).astype("float32"), batch_size=len(batch), verbose=0)
+        drop_sum = np.zeros(IMG_SIZE, "float32")
+        count = np.zeros(IMG_SIZE, "float32")
+        for (yy, xx), row in zip(boxes, po):
+            drop_sum[yy:yy + OCC_PATCH, xx:xx + OCC_PATCH] += p[top] - row[top]
+            count[yy:yy + OCC_PATCH, xx:xx + OCC_PATCH] += 1
+        drop = drop_sum / np.maximum(count, 1)
+        biggest = float((p[top] - po[:, top]).max())
+        occ = overlay(img224, np.clip(drop, 0, None) / (max(float(drop.max()), 1e-8)))
+        occ_item = (occ, f"Hiding the red parts lowers the {names[top]} score most "
+                         f"(largest drop {biggest * 100:.1f} points). Blue parts barely matter.")
+
+        # 4. last step in numbers: score of each grade = sum over 1280 features of (average x weight) + bias
+        feat_items, numbers = [], ""
+        if _simple_head:
+            conv = _base_net(h, training=False)[0].numpy()
+            g = conv.mean(axis=(0, 1))
+            W, b = _dense[0].get_weights()
+            logits = g @ W + b
+            contrib = g * W[:, top]
+            for j in np.argsort(contrib)[::-1][:4]:
+                cam_j = np.clip(conv[..., j], 0, None)
+                feat_items.append((overlay(img224, cam_j / (cam_j.max() + 1e-8)),
+                                   f"Feature #{j}: average {g[j]:.2f} x weight {W[j, top]:+.2f} "
+                                   f"= {contrib[j]:+.2f} towards {names[top]}"))
+            rows = "".join(
+                f'<tr{" class=sv-top" if i == top else ""}><td>{names[i]}</td><td>{logits[i]:+.2f}</td>'
+                f'<td>{_pct(float(p[i]))}</td></tr>' for i in range(NUM_CLASSES))
+            pos = float(contrib[contrib > 0].sum())
+            share = float(np.sort(contrib)[::-1][:10].sum()) / pos if pos > 0 else 0
+            numbers = (f'<table class="sv-table"><tr><th>Grade</th><th>Score (logit)</th><th>Probability</th></tr>'
+                       f'{rows}</table><div class="sv-sub">Each score is the 1280 feature averages times '
+                       f'that grade\'s weights, plus a bias. Softmax then turns the scores into probabilities. '
+                       f'The top 10 features give {share:.0%} of the positive push towards {names[top]}.</div>')
+
+        steps = [("Input", "Your crop, resized to 224 x 224 x 3 and enhanced (bilateral filter + CLAHE)")]
+        steps.append(("Scale", "Pixel values 0 to 255 become -1 to 1 (Rescaling layer)"))
+        for depth, lname, shp in shapes:
+            steps.append((f"MobileNetV2 ({depth.lower()})", f"{lname}: {shp[0]} x {shp[1]} x {shp[2]}"))
+        if _simple_head:
+            steps.append(("Pooling", f"Each of the {_dense[0].get_weights()[0].shape[0]} feature maps is "
+                                     "averaged to one number (GlobalAveragePooling)"))
+            steps.append(("Dense", "One score per grade: features x weights + bias"))
+            steps.append(("Softmax", f"Scores become probabilities: {names[top]} {_pct(float(p[top]))}"))
+        chain = "".join(f'<li><b>{a}</b><span>{b_}</span></li>' for a, b_ in steps)
+        html = (f'<div class="sv-trace"><div class="sv-h">The path from photo to answer</div>'
+                f'<ol class="sv-chain">{chain}</ol>{numbers}</div>')
+        return html, stage_items or None, grade_items, [occ_item], feat_items or None
+    except Exception as e:
+        print("Trace failed:", e)
+        return trace_empty(f"The trace could not run on this crop ({type(e).__name__}). The result above is unaffected.")
 
 
 # ----------------------------------------------------------------------------------------------
@@ -466,6 +625,17 @@ footer {{ display: none !important; }}
 .dark .sv-legend-col {{ display: flex !important; }}
 .dark .sv-legend-h-wrap {{ display: none !important; }}
 
+.sv-explain {{ margin-top: 4px; }}
+.sv-explain > button span, .sv-explain .label-wrap span {{ font-size: 18px !important; font-weight: 800 !important; color: var(--sv-strong) !important; }}
+#sv-trace-btn {{ width: auto !important; flex: 0 0 auto !important; align-self: flex-start; }}
+.sv-chain {{ list-style: none; padding: 0; margin: 6px 0 12px; display: flex; flex-wrap: wrap; gap: 6px; }}
+.sv-chain li {{ border: 1px solid var(--sv-line); border-radius: 10px; padding: 6px 10px; font-size: 12.5px;
+               color: var(--sv-muted); background: var(--sv-card); }}
+.sv-chain li b {{ display: block; color: var(--sv-strong); font-size: 13px; }}
+.sv-table {{ border-collapse: collapse; margin: 4px 0 6px; font-size: 13.5px; color: var(--sv-text); }}
+.sv-table th, .sv-table td {{ border-bottom: 1px solid var(--sv-line); padding: 5px 16px 5px 0; text-align: left; }}
+.sv-table th {{ color: var(--sv-muted); font-weight: 600; font-size: 12px; }}
+.sv-table tr.sv-top td {{ font-weight: 800; color: var(--sv-strong); }}
 .sv-footer {{ display:flex; justify-content:space-between; flex-wrap:wrap; gap: 8px; color: var(--sv-muted); font-size: 12px; padding: 4px 4px 10px; }}
 @media (max-width: 760px) {{ .sv-class {{ font-size: 40px; }} .sv-ring {{ width: 100px; height: 100px; }} }}
 """
@@ -537,9 +707,30 @@ with gr.Blocks(title="SawitVision") as demo:
                 gr.HTML(LEGEND_V)
         gr.HTML(LEGEND_H, elem_classes="sv-legend-h-wrap")
 
+    with gr.Accordion("How the model decided", open=False, elem_classes="sv-card sv-explain"):
+        gr.HTML('<div class="sv-sub">Traces the crop you just checked back through the network: what each '
+                'depth of MobileNetV2 reacts to, where each grade found evidence, which parts the answer '
+                'depends on, and the final sum that picks the grade. Takes a few seconds.</div>')
+        trace_btn = gr.Button("Trace this crop", size="sm", elem_id="sv-trace-btn")
+        trace_html = gr.HTML(trace_empty()[0])
+        gr.HTML('<div class="sv-h">1. Inside MobileNetV2, from early to deep layers</div>')
+        gal_stages = gr.Gallery(show_label=False, columns=1, height="auto", object_fit="contain",
+                                allow_preview=True)
+        with gr.Row():
+            with gr.Column(scale=3):
+                gr.HTML('<div class="sv-h">2. Grad-CAM for each grade</div>')
+                gal_grades = gr.Gallery(show_label=False, columns=3, height="auto", object_fit="contain")
+            with gr.Column(scale=1, min_width=200):
+                gr.HTML('<div class="sv-h">3. Occlusion test</div>')
+                gal_occ = gr.Gallery(show_label=False, columns=1, height="auto", object_fit="contain")
+        gr.HTML('<div class="sv-h">4. Features that added most to the chosen grade</div>')
+        gal_feats = gr.Gallery(show_label=False, columns=4, height="auto", object_fit="contain")
+
     gr.HTML(FOOTER)
 
-    outs = [result, img_orig, img_enh, img_cam]
+    last_crop = gr.State(None)
+    trace_outs = [trace_html, gal_stages, gal_grades, gal_occ, gal_feats]
+    outs = [result, img_orig, img_enh, img_cam, last_crop, *trace_outs]
     mode_btn.click(None, js=TOGGLE_JS)
     upload_btn.upload(load_upload, inputs=upload_btn, outputs=[editor, original, *outs])
     camera_btn.click(show_camera, outputs=camera)
@@ -547,6 +738,7 @@ with gr.Blocks(title="SawitVision") as demo:
     clear_btn.click(clear_loop, inputs=original, outputs=editor)
     remove_btn.click(remove_photo, outputs=[editor, original, *outs, camera])
     check_btn.click(classify_lasso, inputs=[editor, original], outputs=outs)
+    trace_btn.click(trace_crop, inputs=last_crop, outputs=trace_outs)
 
 demo.queue(max_size=20)
 
